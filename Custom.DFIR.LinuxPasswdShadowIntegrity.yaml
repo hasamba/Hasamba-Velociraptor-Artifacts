@@ -1,0 +1,67 @@
+name: Custom.DFIR.LinuxPasswdShadowIntegrity
+author: Yaniv Radunsky @ tenroot & Hohit (AI)
+description: |
+  Hunt for suspicious modifications to /etc/passwd and /etc/shadow.
+  Collects file metadata, hashes, and content checks that detect
+  planted accounts, UID 0 clones, and shadow-file tampering
+  consistent with T1136.001 account creation/manipulation.
+
+reference:
+  - https://attack.mitre.org/techniques/T1136.001/
+
+type: CLIENT
+
+parameters:
+  - name: TargetGlob
+    type: glob
+    default: /etc/passwd*
+  - name: TargetGlob2
+    type: glob
+    default: /etc/shadow*
+  - name: FilterRegex
+    type: regex
+    default: "."
+  - name: SuspiciousLineRegex
+    type: regex
+    default: "(:0:0:|/root:|::0$)"
+
+sources:
+  - name: FileMetadata
+    description: Metadata and hashes of account files
+    query: |
+      LET AccFiles <=
+        SELECT OSPath, Size, Mtime, Ctime FROM glob(globs=[TargetGlob, TargetGlob2])
+      SELECT OSPath,
+             Size,
+             Mtime AS Modified,
+             timestamp(epoch=Mtime) AS Modified_TS,
+             hash(path=OSPath, hashselect="MD5,SHA256") AS Hashes
+      FROM AccFiles
+      WHERE OSPath =~ FilterRegex
+
+  - name: PasswdContent
+    description: Full /etc/passwd lines with suspicious ones flagged
+    query: |
+      SELECT Line,
+             if(condition=Line =~ SuspiciousLineRegex, then="SUSPECT", else="ok") AS Assessment
+      FROM parse_lines(filename="/etc/passwd")
+
+  - name: PasswdSuspicious
+    description: Only suspicious passwd lines (UID 0 dupes, root shells)
+    query: |
+      SELECT Line
+      FROM parse_lines(filename="/etc/passwd")
+      WHERE Line =~ SuspiciousLineRegex
+
+  - name: ShadowContent
+    description: Shadow file hashes and per-user password status
+    query: |
+      SELECT Line,
+             if(condition=Line =~ "^\\w+:\\$[0-9]+\\$", then="hashed_pw", else="OTHER") AS PwState
+      FROM parse_lines(filename="/etc/shadow")
+
+column_types:
+  - name: Modified_TS
+    type: timestamp
+  - name: Modified
+    type: timestamp
