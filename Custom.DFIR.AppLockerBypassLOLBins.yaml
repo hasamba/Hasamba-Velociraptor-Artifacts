@@ -1,0 +1,63 @@
+name: Custom.DFIR.AppLockerBypassLOLBins
+author: Yaniv Radunsky @ tenroot & Hohit (AI)
+description: |
+  Detect AppLocker bypass via LOLBins (MSBuild.exe, InstallUtil.exe, RegAsm.exe, RegSvcs.exe)
+  by parsing Sysmon process creation events (EventID 1) from the Windows event logs and
+  also checking currently running processes. T1218.004 - Install System Services with tools.
+
+reference:
+  - https://attack.mitre.org/techniques/T1218.004/
+
+type: CLIENT
+
+parameters:
+  - name: EVTXGlob
+    type: glob
+    default: C:/Windows/System32/winevt/Logs/Microsoft-Windows-Sysmon%4Operational.evtx
+  - name: FilterRegex
+    type: regex
+    default: "(?i)(MSBuild\\.exe|InstallUtil\\.exe|RegAsm\\.exe|RegSvcs\\.exe|MSHTA\\.exe|Regsvr32\\.exe)"
+  - name: ExcludeRegex
+    type: regex
+    default: "(?i)(Windows\\\\Microsoft\\\\NET|nupkg|vb\\s*/)"
+
+sources:
+  - name: SysmonEvents
+    description: Sysmon EventID 1 process creation events involving known LOLBins
+    query: |
+      LET EvtxFiles = SELECT OSPath FROM glob(globs=EVTXGlob)
+      SELECT timestamp(epoch=System.TimeCreated.SystemTime) AS EventTime,
+             System.Computer AS Computer,
+             EventData.Image AS Image,
+             EventData.CommandLine AS CommandLine,
+             EventData.ParentImage AS ParentImage,
+             EventData.User AS User,
+             EventData.Hashes AS Hashes,
+             EventData.IntegrityLevel AS IntegrityLevel
+      FROM foreach(
+        row=EvtxFiles,
+        query={
+          SELECT System, EventData FROM parse_evtx(filename=OSPath)
+          WHERE System.EventID.Value = 1 AND EventData.Image =~ FilterRegex
+        })
+      WHERE NOT CommandLine =~ ExcludeRegex
+
+  - name: LiveProcesses
+    description: Currently running LOLBin processes on the endpoint
+    query: |
+      SELECT timestamp(epoch=now()) AS CollectionTime,
+             Pid, Ppid, Name, Exe, CommandLine, Username
+      FROM pslist()
+      WHERE Name =~ FilterRegex AND NOT CommandLine =~ ExcludeRegex
+
+column_types:
+  - name: EventTime
+    type: timestamp
+  - name: CollectionTime
+    type: timestamp
+  - name: Image
+    type: url_path
+  - name: ParentImage
+    type: url_path
+  - name: Hashes
+    type: text
