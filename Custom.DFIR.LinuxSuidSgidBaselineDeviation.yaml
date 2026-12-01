@@ -1,0 +1,102 @@
+name: Custom.DFIR.LinuxSuidSgidBaselineDeviation
+author: Yaniv Radunsky @ tenroot & Hohit (AI)
+description: |
+  Finds SUID/SGID binaries on a Linux endpoint that do not match a known-good baseline.
+
+  Setuid/setgid binaries are a classic privilege-escalation vector (MITRE ATT&CK T1548.001 -
+  Setuid and Setgid). Attackers may drop malicious SUID copies of shells (e.g. /tmp/bash)
+  or abuse pre-existing SUID utilities. This artifact enumerates every file carrying the
+  setuid or setgid bit across common executable paths, builds a baseline either from a
+  comma-separated known-good list or an optional baseline file collected from a known-good
+  host, and reports only binaries that are NOT in the baseline.
+
+reference:
+  - https://attack.mitre.org/techniques/T1548.001/
+
+type: CLIENT
+
+parameters:
+  - name: TargetGlob
+    type: glob
+    default: "/{bin,sbin,usr/bin,usr/sbin,usr/local/bin,usr/local/sbin,tmp,var/tmp,dev/shm,home,root,opt}/**/*"
+    description: Glob pattern for directories to scan for SUID/SGID binaries.
+
+  - name: BaselineFile
+    type: string
+    default: ""
+    description: |
+      Optional path to a baseline file on the client (one binary path per line, as
+      produced on a known-good host by: find / -xdev -type f \( -perm -4000 -o -perm -2000 \) | sort).
+      Lines starting with '#' or blank lines are ignored. Takes precedence over KnownGoodSet.
+
+  - name: KnownGoodSet
+    type: string
+    default: "/usr/bin/sudo,/usr/bin/su,/usr/bin/passwd,/usr/bin/chsh,/usr/bin/chfn,/usr/bin/newgrp,/usr/bin/gpasswd,/usr/bin/mount,/usr/bin/umount,/usr/bin/pkexec,/usr/bin/staprun,/usr/sbin/unix_chkpwd,/usr/bin/mtr,/usr/bin/ssh-keysign,/usr/bin/sulogin,/usr/bin/fusermount,/usr/bin/fusermount3,/usr/bin/screen,/usr/bin/at,/usr/bin/chage,/usr/bin/wall,/usr/bin/crontab,/usr/bin/write,/usr/bin/expiry,/usr/lib/openssh/ssh-keysign,/usr/libexec/polkit-agent-helper-1,/usr/lib/dbus-1.0/dbus-daemon-launch-helper,/usr/lib/snapd/snap-confine"
+    description: Comma-separated list of known-good SUID/SGID binary paths.
+
+  - name: ScanFilterRegex
+    type: regex
+    default: "."
+    description: Only report binaries whose OSPath matches this regex.
+
+  - name: ExcludeFilterRegex
+    type: regex
+    default: "^/(proc|sys|dev)/"
+    description: Skip paths matching this regex (e.g. procfs/sysfs noise).
+
+  - name: IncludeSgid
+    type: bool
+    default: true
+    description: Also treat setgid-only binaries as findings.
+
+sources:
+  - name: Results
+    description: SUID/SGID binaries that deviate from the known-good baseline.
+    query: |
+      LET BaseList <= split(string=KnownGoodSet, sep=",")
+      LET FileBaseline <= if(
+        condition=BaselineFile,
+        then={
+          SELECT Line AS BinPath
+          FROM split_records(filenames=BaselineFile, regex="\n", columns=["Line"])
+          WHERE NOT Line =~ "^\\s*(#.*)?$" AND Line != ""
+        },
+        else={ SELECT Num AS BinPath FROM range(start=0, end=0) })
+
+      LET SuidFiles <= SELECT OSPath, Size, Mtime, Data.mode AS Mode
+        FROM glob(globs=TargetGlob)
+        WHERE NOT OSPath =~ ExcludeFilterRegex
+          AND Size > 0
+          AND Mode =~ "^-"
+          AND Mode =~ "[sS]"
+
+      SELECT
+        OSPath AS Path,
+        Mode AS Mode,
+        Size AS Size,
+        Mtime AS Mtime,
+        hash(path=OSPath, hashselect="SHA256").SHA256 AS SHA256,
+        read_file(filename=OSPath, length=8) AS MagicHeader
+      FROM SuidFiles
+      WHERE OSPath =~ ScanFilterRegex
+        AND NOT OSPath IN FileBaseline.BinPath
+        AND NOT OSPath IN BaseList
+
+  - name: AllSuid
+    description: Complete inventory of SUID/SGID binaries found (audit reference).
+    query: |
+      SELECT OSPath AS Path, Data.mode AS Mode, Size AS Size, Mtime AS Mtime
+      FROM glob(globs=TargetGlob)
+      WHERE NOT OSPath =~ ExcludeFilterRegex
+        AND Size > 0
+        AND Data.mode =~ "^-"
+        AND Data.mode =~ "[sS]"
+        AND OSPath =~ ScanFilterRegex
+
+column_types:
+  - name: Mtime
+    type: timestamp
+  - name: Path
+    type: path
+  - name: SHA256
+    type: hash
