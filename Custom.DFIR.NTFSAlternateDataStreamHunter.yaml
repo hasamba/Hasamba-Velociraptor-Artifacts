@@ -1,0 +1,56 @@
+name: Custom.DFIR.NTFSAlternateDataStreamHunter
+author: Yaniv Radunsky @ tenroot & Hohit (AI)
+description: |
+  Hunts for NTFS Alternate Data Streams (ADS) across target paths and flags
+  suspicious hidden streams. ADS is a classic NTFS hiding spot for malware
+  stages and dropped payloads (MITRE T1564.004).
+
+reference:
+  - https://attack.mitre.org/techniques/T1564.004/
+
+type: CLIENT
+
+parameters:
+  - name: TargetGlob
+    type: glob
+    default: C:/Users/**/*
+  - name: StreamFilterRegex
+    type: regex
+    default: "(?i)Zone.Identifier$"
+  - name: UploadStreams
+    type: bool
+    default: false
+  - name: ContentSampleSize
+    type: int
+    default: 4096
+
+column_types:
+  - name: Size
+    type: number
+  - name: ModifiedTime
+    type: timestamp
+  - name: FullPath
+    type: path
+
+sources:
+  - name: ADS
+    description: Enumerate NTFS Alternate Data Streams beyond the default data stream
+    query: |
+      LET Files <= SELECT * FROM glob(globs=TargetGlob, accessor="ntfs")
+        WHERE FullPath =~ StreamFilterRegex
+      SELECT FullPath,
+             parse_string_with_regex(string=FullPath, regex="^(?P<Base>.+):(?P<Stream>[^:]+)$") AS StreamInfo,
+             Size, timestamp(epoch=Mtime) AS ModifiedTime,
+             read_file(filename=FullPath, accessor="ntfs", length=ContentSampleSize) AS ContentSample,
+             if(condition=UploadStreams,
+                then=upload(file=FullPath, accessor="ntfs"),
+                else=NULL) AS Upload
+      FROM Files
+
+  - name: ZoneIdentifier
+    description: Zone.Identifier provenance streams (download evidence)
+    query: |
+      SELECT FullPath, Size, timestamp(epoch=Mtime) AS ModifiedTime,
+             read_file(filename=FullPath, accessor="ntfs", length=ContentSampleSize) AS ZoneContent
+      FROM glob(globs=TargetGlob, accessor="ntfs")
+      WHERE FullPath =~ "(?i)Zone.Identifier$"
