@@ -1,0 +1,426 @@
+name: Custom.DFIR.TunnelingTools
+author: Yaniv Radunsky @ tenroot & Hohit (AI)
+description: |
+  One-stop hunt for port forwarding / protocol tunneling tools (MITRE ATT&CK
+  T1572) on Windows, Linux and macOS. Merges and fixes the former
+  TunnelingToolHunt, PortForwardingTunnelToolsDetection and TunnelingToolUsage
+  artifacts.
+
+  Tools covered by default: chisel, ligolo(-ng), frp (frpc/frps), ngrok,
+  cloudflared, gost, revsocks, rsocx, iox, socat, plink, stunnel, sshuttle,
+  devtunnel, rathole, inlets, reGeorg/Neo-reGeorg, tunna, pivotnacci - plus
+  generic tunnel arguments (ssh/plink -R/-L/-D forwards, chisel R:socks,
+  socks5://, socat TCP-LISTEN, netsh portproxy add) for renamed binaries.
+
+  Sources (each one only runs on the OS it applies to):
+  - Processes: live processes matched by name, path or command line, hashed.
+  - Connections: every socket (incl. LISTEN) owned by a suspect process.
+  - Binaries: tool binaries in staging folders, matched by file name AND by a
+    YARA content scan for embedded Go module paths / usage strings, so renamed
+    binaries (e.g. chisel dropped as svchost.exe) are still found.
+  - ConfigFiles: ngrok / cloudflared config files. ngrok.yml holds the
+    authtoken, which ties the tunnel to an ngrok account (subpoena / takedown).
+  - WindowsPersistence: Run/RunOnce for HKLM and for EVERY user's NTUSER.DAT
+    (raw_reg, so logged-off users are covered), service ImagePath, scheduled
+    task actions, and netsh portproxy rules (any rule is reported).
+  - WindowsExecutionHistory: Security 4688 and Sysmon EID 1 process creation.
+  - WindowsPrefetch: built-in Windows.Forensics.Prefetch filtered to the tools.
+  - UnixPersistence: systemd units, cron, rc scripts, autostart, launchd.
+  - ShellHistory: bash/zsh/etc. history and PowerShell PSReadLine history.
+
+  Note: plink, socat, stunnel and cloudflared have legitimate admin uses -
+  allowlist known-good paths/command lines with ExcludeRegex.
+
+reference:
+  - https://attack.mitre.org/techniques/T1572/
+  - https://github.com/jpillora/chisel
+  - https://github.com/nicocha30/ligolo-ng
+  - https://github.com/fatedier/frp
+
+type: CLIENT
+
+parameters:
+  - name: ToolRegex
+    type: regex
+    description: Tool names, matched against process names/paths/command lines, file names, prefetch, registry and config contents.
+    default: '(?i)(^|[^a-z0-9])(chisel|socat|plink|ngrok|frpc|frps|ligolo|cloudflared|gost|revsocks|rsocx|iox|stunnel|sshuttle|devtunnel|rathole|inlets|neoreg|regeorg|tunna|pivotnacci)([^a-z]|$)'
+
+  - name: TunnelArgRegex
+    type: regex
+    description: Tunnel-style command-line arguments, to catch renamed binaries and native ssh forwarding.
+    default: '(?i)(\s-[RL]\s*(\S+:)?\d{1,5}:[\w.\[\]-]+:\d{1,5}|\s-D\s*(\S+:)?\d{2,5}(\s|$)|\sR:(socks|\d{1,5}:)|socks5?://|tcp\d?-listen:|portproxy\s+add\s)'
+
+  - name: ExcludeRegex
+    type: regex
+    description: Optional allowlist. Rows whose path / command line / value match are dropped. Empty = no allowlist.
+    default: ""
+
+  - name: StagingGlobs
+    type: csv
+    description: Folders searched for dropped tool binaries and frp config files.
+    default: |
+      Glob
+      C:/Users/*/Downloads/**
+      C:/Users/*/Desktop/**
+      C:/Users/*/AppData/Local/Temp/**
+      C:/Users/*/AppData/Local/*
+      C:/Users/*/AppData/Roaming/*
+      C:/Users/*/AppData/Roaming/*/*
+      C:/Users/Public/**
+      C:/Windows/Temp/**
+      C:/Windows/Tasks/*
+      C:/ProgramData/*
+      C:/ProgramData/*/*
+      C:/PerfLogs/**
+      C:/Temp/**
+      /tmp/**
+      /var/tmp/**
+      /dev/shm/**
+      /usr/local/bin/*
+      /opt/*
+      /opt/*/*
+      /home/*/*
+      /home/*/.local/bin/*
+      /root/*
+      /root/.local/bin/*
+      /srv/*
+      /Users/*/Downloads/**
+      /Users/Shared/**
+      /private/tmp/**
+
+  - name: ContentScan
+    type: bool
+    description: YARA-scan executables in the staging folders for embedded tool signatures (finds renamed binaries).
+    default: Y
+
+  - name: MaxScanSize
+    type: int
+    description: Skip YARA scanning files bigger than this (bytes).
+    default: "157286400"
+
+  - name: DateAfter
+    type: timestamp
+    description: Optional lower bound for event log hits.
+
+  - name: UploadBinaries
+    type: bool
+    description: Upload tool binaries found on disk.
+    default: N
+
+  - name: YaraRule
+    type: yara
+    description: Content signatures for renamed tunneling binaries.
+    default: |
+      rule TunnelingTool {
+        meta:
+          description = "Embedded module paths / usage strings of common tunneling tools"
+        strings:
+          $chisel      = "github.com/jpillora/chisel" ascii
+          $ligolo      = "github.com/nicocha30/ligolo-ng" ascii
+          $frp         = "github.com/fatedier/frp" ascii
+          $gost1       = "github.com/ginuerzh/gost" ascii
+          $gost2       = "github.com/go-gost/" ascii
+          $cloudflared = "github.com/cloudflare/cloudflared" ascii
+          $revsocks    = "github.com/kost/revsocks" ascii
+          $iox         = "github.com/eddieivan01/iox" ascii
+          $ngrok       = "go.ngrok.com/" ascii
+          $plink       = "Plink: command-line connection utility" ascii
+        condition:
+          (uint16(0) == 0x5A4D or uint32(0) == 0x464C457F or
+           uint32(0) == 0xFEEDFACF or uint32(0) == 0xCFFAEDFE) and any of them
+      }
+
+sources:
+  - name: Processes
+    description: Live processes matching tool names or tunnel arguments.
+    query: |
+      LET Suspects = SELECT Pid, Ppid, Name, Exe, CommandLine, Username, CreateTime,
+             if(condition=Name =~ ToolRegex OR Exe =~ ToolRegex,
+                then="ToolName",
+                else=if(condition=CommandLine =~ ToolRegex,
+                        then="ToolInCommandLine",
+                        else="TunnelArguments")) AS MatchType
+        FROM pslist()
+        WHERE (Name =~ ToolRegex OR Exe =~ ToolRegex
+               OR CommandLine =~ ToolRegex OR CommandLine =~ TunnelArgRegex)
+          AND NOT if(condition=ExcludeRegex,
+                     then=Exe =~ ExcludeRegex OR CommandLine =~ ExcludeRegex,
+                     else=FALSE)
+
+      SELECT Pid, Ppid, Name, Exe, CommandLine, Username, CreateTime, MatchType,
+             if(condition=Exe,
+                then=hash(path=Exe, hashselect=["MD5", "SHA256"])) AS Hash,
+             if(condition=Exe,
+                then=authenticode(filename=Exe).Trusted) AS Signed
+      FROM Suspects
+
+  - name: Connections
+    description: All sockets (incl. listeners) owned by suspect processes.
+    query: |
+      LET Suspects <= SELECT Pid AS SuspectPid, Name AS SuspectName,
+             CommandLine AS SuspectCommandLine
+        FROM pslist()
+        WHERE (Name =~ ToolRegex OR Exe =~ ToolRegex
+               OR CommandLine =~ ToolRegex OR CommandLine =~ TunnelArgRegex)
+          AND NOT if(condition=ExcludeRegex,
+                     then=Exe =~ ExcludeRegex OR CommandLine =~ ExcludeRegex,
+                     else=FALSE)
+
+      SELECT * FROM foreach(row=Suspects, query={
+        SELECT SuspectPid AS Pid, SuspectName AS Name,
+               SuspectCommandLine AS CommandLine,
+               FamilyString AS Family, TypeString AS Type, Status,
+               Laddr.IP AS LocalIP, Laddr.Port AS LocalPort,
+               Raddr.IP AS RemoteIP, Raddr.Port AS RemotePort, Timestamp
+        FROM netstat()
+        WHERE Pid = SuspectPid
+      })
+
+  - name: Binaries
+    description: Tool binaries in staging folders, matched by file name and by YARA content scan.
+    query: |
+      LET Candidates = SELECT OSPath, Size, Mtime, Btime, Mode
+        FROM glob(globs=StagingGlobs.Glob)
+        WHERE NOT IsDir AND Size > 0
+          AND NOT if(condition=ExcludeRegex,
+                     then=OSPath =~ ExcludeRegex, else=FALSE)
+
+      // Name hits are limited to executables, downloaded packages/archives and
+      // frp config files, so documents that merely mention a tool (e.g. Sigma
+      // rules like proc_creation_win_pua_chisel.yml) are not reported.
+      LET NameHits = SELECT OSPath, Size, Mtime, Btime,
+             "FileName" AS MatchType, OSPath.Basename AS Indicator
+        FROM Candidates
+        WHERE OSPath.Basename =~ ToolRegex
+          AND (OSPath.Basename =~ '(?i)\.(exe|dll|scr|com|bin|msi|zip|7z|rar|gz|tgz|tar|xz|deb|rpm|appimage|dmg|pkg)$'
+               OR OSPath.Basename =~ '(?i)^frp[cs]?.*\.(ini|toml|ya?ml|json)$'
+               OR Mode =~ 'x')
+
+      // Only executables are scanned: PE/ELF/Mach-O are enforced by the rule,
+      // this pre-filter just avoids reading documents, archives etc.
+      LET ExecCandidates = SELECT OSPath, Size, Mtime, Btime
+        FROM Candidates
+        WHERE Size > 300000 AND Size < MaxScanSize
+          AND NOT OSPath.Basename =~ ToolRegex
+          AND (OSPath =~ '(?i)\.(exe|dll|scr|com|bin|dat|tmp)$' OR Mode =~ 'x')
+
+      LET ContentHits = SELECT * FROM foreach(row=ExecCandidates, query={
+          SELECT OSPath, Size, Mtime, Btime,
+                 "FileContent" AS MatchType, String.Name AS Indicator
+          FROM yara(files=OSPath, rules=YaraRule, number=1)
+        })
+
+      SELECT OSPath, Size, Mtime, Btime, MatchType, Indicator,
+             hash(path=OSPath, hashselect=["MD5", "SHA256"]) AS Hash,
+             if(condition=UploadBinaries, then=upload(file=OSPath)) AS Upload
+      FROM chain(
+        a=NameHits,
+        b={ SELECT * FROM if(condition=ContentScan, then=ContentHits) })
+
+  - name: ConfigFiles
+    description: ngrok / cloudflared configuration files (ngrok.yml contains the account authtoken).
+    query: |
+      LET ConfigGlobs = (
+        "C:/Users/*/AppData/Local/ngrok/*",
+        "C:/Users/*/.ngrok2/*",
+        "C:/Users/*/.config/ngrok/*",
+        "C:/Users/*/.cloudflared/*",
+        "C:/Windows/System32/config/systemprofile/.cloudflared/*",
+        "C:/Windows/System32/config/systemprofile/AppData/Local/ngrok/*",
+        "/home/*/.config/ngrok/*",
+        "/home/*/.ngrok2/*",
+        "/home/*/.cloudflared/*",
+        "/root/.config/ngrok/*",
+        "/root/.ngrok2/*",
+        "/root/.cloudflared/*",
+        "/etc/cloudflared/*",
+        "/Users/*/Library/Application Support/ngrok/*",
+        "/Users/*/.ngrok2/*",
+        "/Users/*/.cloudflared/*")
+
+      SELECT OSPath, Size, Mtime, Btime,
+             read_file(filename=OSPath, length=8192) AS Content,
+             hash(path=OSPath, hashselect=["SHA256"]).SHA256 AS SHA256
+      FROM glob(globs=ConfigGlobs)
+      WHERE NOT IsDir
+
+  - name: WindowsPersistence
+    description: Run/RunOnce (HKLM + every NTUSER.DAT), service ImagePath, scheduled tasks and netsh portproxy rules.
+    precondition: SELECT OS FROM info() WHERE OS = 'windows'
+    query: |
+      LET MachineRun = SELECT "RunKey" AS Type, OSPath.Dirname AS Location,
+             Name, str(str=Data.value) AS Value, Mtime
+        FROM glob(accessor="registry", globs=[
+          "HKEY_LOCAL_MACHINE/SOFTWARE/Microsoft/Windows/CurrentVersion/Run/*",
+          "HKEY_LOCAL_MACHINE/SOFTWARE/Microsoft/Windows/CurrentVersion/RunOnce/*",
+          "HKEY_LOCAL_MACHINE/SOFTWARE/WOW6432Node/Microsoft/Windows/CurrentVersion/Run/*",
+          "HKEY_LOCAL_MACHINE/SOFTWARE/WOW6432Node/Microsoft/Windows/CurrentVersion/RunOnce/*",
+          "HKEY_LOCAL_MACHINE/SOFTWARE/Microsoft/Windows/CurrentVersion/Policies/Explorer/Run/*"])
+        WHERE NOT IsDir
+
+      // raw_reg over each NTUSER.DAT covers logged-off users too; the auto
+      // accessor falls back to NTFS for hives locked by a logged-on user.
+      LET UserHives = SELECT OSPath AS Hive FROM glob(globs="C:/Users/*/NTUSER.DAT")
+      LET UserRun = SELECT * FROM foreach(row=UserHives, query={
+          SELECT "UserRunKey" AS Type,
+                 format(format="%v :: %v", args=[Hive, OSPath.Dirname.Path]) AS Location,
+                 Name, str(str=Data.value) AS Value, Mtime
+          FROM glob(globs="/Software/Microsoft/Windows/CurrentVersion/{Run,RunOnce}/*",
+                    root=pathspec(DelegatePath=Hive), accessor="raw_reg")
+          WHERE NOT IsDir
+        })
+
+      LET Services = SELECT "Service" AS Type, OSPath.Dirname AS Location,
+             OSPath.Dirname.Basename AS Name, str(str=Data.value) AS Value, Mtime
+        FROM glob(accessor="registry",
+                  globs="HKEY_LOCAL_MACHINE/SYSTEM/CurrentControlSet/Services/*/ImagePath")
+
+      LET Tasks = SELECT OSPath, Mtime,
+             utf16(string=read_file(filename=OSPath, length=1000000)) AS Xml
+        FROM glob(globs="C:/Windows/System32/Tasks/**")
+        WHERE NOT IsDir
+      LET TaskActions = SELECT OSPath, Mtime,
+             parse_string_with_regex(string=Xml, regex="<Command>(?P<C>[^<]*)</Command>").C AS Cmd,
+             parse_string_with_regex(string=Xml, regex="<Arguments>(?P<A>[^<]*)</Arguments>").A AS Args
+        FROM Tasks
+      LET TaskRows = SELECT "ScheduledTask" AS Type, OSPath AS Location,
+             OSPath.Basename AS Name,
+             if(condition=Args, then=format(format="%v %v", args=[Cmd, Args]),
+                else=Cmd) AS Value, Mtime
+        FROM TaskActions
+
+      LET Candidates = SELECT * FROM chain(a=MachineRun, b=UserRun, c=Services, d=TaskRows)
+        WHERE (Value =~ ToolRegex OR Value =~ TunnelArgRegex OR Name =~ ToolRegex)
+          AND NOT if(condition=ExcludeRegex, then=Value =~ ExcludeRegex, else=FALSE)
+
+      // Any netsh portproxy rule is reported: name = listen addr/port, value = target.
+      LET PortProxy = SELECT "NetshPortProxy" AS Type, OSPath.Dirname AS Location,
+             Name, str(str=Data.value) AS Value, Mtime
+        FROM glob(accessor="registry",
+                  globs="HKEY_LOCAL_MACHINE/SYSTEM/CurrentControlSet/Services/PortProxy/**")
+        WHERE NOT IsDir
+
+      SELECT * FROM chain(a=Candidates, b=PortProxy)
+
+  - name: WindowsExecutionHistory
+    description: Security 4688 and Sysmon EID 1 process creation events for the tools.
+    precondition: SELECT OS FROM info() WHERE OS = 'windows'
+    query: |
+      LET EvtxFiles = SELECT OSPath FROM glob(globs=[
+          "C:/Windows/System32/winevt/Logs/Security.evtx",
+          "C:/Windows/System32/winevt/Logs/Microsoft-Windows-Sysmon%4Operational.evtx"])
+
+      LET Events = SELECT * FROM foreach(row=EvtxFiles, query={
+          SELECT timestamp(epoch=System.TimeCreated.SystemTime) AS EventTime,
+                 System.EventID.Value AS EventID,
+                 System.Channel AS Channel,
+                 System.Computer AS Computer,
+                 if(condition=EventData.NewProcessName,
+                    then=EventData.NewProcessName, else=EventData.Image) AS Image,
+                 EventData.CommandLine AS CommandLine,
+                 if(condition=EventData.ParentProcessName,
+                    then=EventData.ParentProcessName, else=EventData.ParentImage) AS ParentImage,
+                 EventData.ParentCommandLine AS ParentCommandLine,
+                 if(condition=EventData.SubjectUserName,
+                    then=format(format="%v\\%v", args=[EventData.SubjectDomainName, EventData.SubjectUserName]),
+                    else=EventData.User) AS User,
+                 EventData.Hashes AS Hashes,
+                 OSPath AS EventLog
+          FROM parse_evtx(filename=OSPath)
+          WHERE ((System.Channel = "Security" AND System.EventID.Value = 4688)
+                 OR (System.Channel =~ "Sysmon" AND System.EventID.Value = 1))
+        })
+
+      SELECT * FROM Events
+      WHERE (Image =~ ToolRegex OR CommandLine =~ ToolRegex OR CommandLine =~ TunnelArgRegex)
+        AND NOT if(condition=ExcludeRegex,
+                   then=Image =~ ExcludeRegex OR CommandLine =~ ExcludeRegex, else=FALSE)
+        AND if(condition=DateAfter, then=EventTime > DateAfter, else=TRUE)
+
+  - name: WindowsPrefetch
+    description: Prefetch execution evidence (run count, last run times) for the tools.
+    precondition: SELECT OS FROM info() WHERE OS = 'windows'
+    query: |
+      SELECT * FROM Artifact.Windows.Forensics.Prefetch(binaryRegex=ToolRegex)
+
+  - name: UnixPersistence
+    description: systemd units, cron, rc scripts, XDG autostart and launchd plists referencing the tools.
+    precondition: SELECT OS FROM info() WHERE OS = 'linux' OR OS = 'darwin'
+    query: |
+      LET PersistGlobs = (
+        "/etc/systemd/system/**",
+        "/lib/systemd/system/*",
+        "/usr/lib/systemd/system/*",
+        "/run/systemd/system/**",
+        "/etc/systemd/user/**",
+        "/home/*/.config/systemd/user/**",
+        "/root/.config/systemd/user/**",
+        "/etc/crontab",
+        "/etc/cron.d/*",
+        "/etc/cron.hourly/*",
+        "/etc/cron.daily/*",
+        "/etc/cron.weekly/*",
+        "/etc/cron.monthly/*",
+        "/var/spool/cron/*",
+        "/var/spool/cron/crontabs/*",
+        "/etc/rc.local",
+        "/etc/rc.d/**",
+        "/etc/init.d/*",
+        "/etc/profile.d/*",
+        "/home/*/.config/autostart/*",
+        "/root/.config/autostart/*",
+        "/etc/xdg/autostart/*",
+        "/Library/LaunchAgents/*",
+        "/Library/LaunchDaemons/*",
+        "/Users/*/Library/LaunchAgents/*")
+
+      LET Files = SELECT OSPath, Mtime, Ctime
+        FROM glob(globs=PersistGlobs)
+        WHERE NOT IsDir AND Size < 1048576
+
+      SELECT * FROM foreach(row=Files, query={
+          SELECT OSPath, Mtime, Ctime, Line
+          FROM parse_lines(filename=OSPath)
+          WHERE (Line =~ ToolRegex OR Line =~ TunnelArgRegex)
+            AND NOT Line =~ '^\s*#'
+            AND NOT if(condition=ExcludeRegex, then=Line =~ ExcludeRegex, else=FALSE)
+        })
+
+  - name: ShellHistory
+    description: Shell and PowerShell PSReadLine history lines mentioning the tools or tunnel arguments.
+    query: |
+      LET HistoryGlobs = (
+        "/home/*/.*_history",
+        "/root/.*_history",
+        "/Users/*/.*_history",
+        "/home/*/.local/share/fish/fish_history",
+        "/root/.local/share/fish/fish_history",
+        "C:/Users/*/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/*_history.txt")
+
+      LET Files = SELECT OSPath, Mtime FROM glob(globs=HistoryGlobs) WHERE NOT IsDir
+
+      // Repeated commands are collapsed into one row with a Count.
+      SELECT OSPath, FileMtime, Line, count() AS Count
+      FROM foreach(row=Files, query={
+          SELECT OSPath, Mtime AS FileMtime, Line
+          FROM parse_lines(filename=OSPath)
+          WHERE (Line =~ ToolRegex OR Line =~ TunnelArgRegex)
+            AND NOT if(condition=ExcludeRegex, then=Line =~ ExcludeRegex, else=FALSE)
+        })
+      GROUP BY OSPath, Line
+
+column_types:
+  - name: CreateTime
+    type: timestamp
+  - name: Mtime
+    type: timestamp
+  - name: Btime
+    type: timestamp
+  - name: Ctime
+    type: timestamp
+  - name: FileMtime
+    type: timestamp
+  - name: EventTime
+    type: timestamp
+  - name: Upload
+    type: preview_upload
